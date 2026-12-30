@@ -4,7 +4,7 @@
 
 # WiiM
 
-**Плагин для [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v0.5.7
+**Плагин для [YaJarvis](https://github.com/newfpv/YaJarvis)** · Lua · v0.5.11
 
 Музыка играет на усилителе или плеере WiiM, а управляете вы голосом через колонку.
 

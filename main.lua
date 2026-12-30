@@ -331,6 +331,11 @@ local function follow()
   end
 end
 
+-- Плагин перезапустился посреди песни: Джарвис считает, что музыки нет, и «стоп» с «паузой» до неё не доходят.
+-- Сам спросить он не догадается, поэтому «Громче и тише» напоминает ему (unseen), а здесь отвечаем на напоминание.
+local unseen, told_at = false, -1e9
+local function told() return jarvis.now() - told_at < 6000 end
+
 -- После перезапуска: играет песня из прежнего списка — продолжаем с ним, иначе это чужая музыка и списка нет.
 local function recall(tries)
   if own or #rows > 0 or not origin() then return end
@@ -341,6 +346,7 @@ local function recall(tries)
   local t = read()
   if t and t.ours and (S.playing or S.paused) and (not own or t.here) then
     if own then own.at, own.timer = t.here, jarvis.timers.every(3000, follow) end
+    unseen = true
     return
   end
   rows, own, S.active, S.gap, S.at = {}, nil, false, nil, 0
@@ -603,7 +609,15 @@ local function choose(kind, query, extra)
     for _, id in ipairs(SPARE) do
       if id ~= source then
         local other, _, _, r = find(id, kind, rest, { strict = id == "disk" or list ~= nil })
-        if other then list, more = other, r break end
+        if other then
+          list, more = other, r
+          -- Название было расслышано неточно, теперь известно верное: в TIDAL та же песня звучит лучше.
+          if r and r.guess and source == "tidal" then
+            local exact, _, unsure = find(source, "track", bare(other[1]), { sure = true })
+            if exact and not unsure then list, more = exact, nil end
+          end
+          break
+        end
         if id == "yandex" and err and r and r.miss then err = err:gsub("^В TIDAL нет", "Ни в TIDAL, ни в Яндекс Музыке нет", 1) end
       end
     end
@@ -786,11 +800,15 @@ local OPS = {
   play_liked = function(a) return play("liked", a.query, { shuffle = a.shuffle == true }) end,
   play_playlist = function(a) return play("playlist", a.query or a.title or a.id, { shuffle = a.shuffle == true }) end,
   pause = function()
+    -- Нам только напомнили, что музыка на паузе: команда не нужна.
+    if told() then read() return done() end
     -- Радио усилитель вместо паузы может остановить.
     local live = own and own.list[1].live
     return simple("transport", "Pause", nil, function(t) return t.state:find("^PAUSED") ~= nil or (live and t.state == "STOPPED") end)
   end,
   resume = function()
+    -- Напомнили, что музыка играет. Если её успели остановить, не включаем.
+    if told() then read() return done() end
     local r = simple("transport", "Play", "<Speed>1</Speed>", function(t) return t.state == "PLAYING" end)
     if not r.error then S.active = true; r.state = remote() end
     return r
@@ -1028,6 +1046,8 @@ end
 
 local function music(req)
   if not OPS[req.op] then return failed("Команда не поддерживается.") end
+  -- Состояние Джарвис спрашивает, только когда о музыке уже знает.
+  if req.op == "state" then unseen, told_at = false, -1e9 end
   return run(req.op, type(req.args) == "table" and req.args or {})
 end
 
@@ -1155,6 +1175,24 @@ local function numbers()
   local bits = h.bits > 0 and h.bits .. " бит"
   return bits and rate and bits .. " · " .. rate or rate or ""
 end
+-- Диск отдаёт обложки маленькими, во весь экран они размыты. Такую же берём в TIDAL: тот же исполнитель и альбом.
+-- Не нашлась — остаётся своя. Экран меняет картинку сам, как только придёт новый адрес.
+local sharp, sharps = {}, 0
+local function sharper()
+  local r = own and own.list[own.at]
+  if not r or r.live or r.by or (r.album or "") == "" or (r.artist or "") == "" then return nil end
+  local who = r.artist:gsub("%s*[,;].*$", "") -- «Pink Floyd, Dick Parry»: гостей не считаем
+  local key = who .. "\n" .. r.album
+  if sharp[key] == nil then
+    if sharps >= 200 then sharp, sharps = {}, 0 end
+    sharp[key], sharps = false, sharps + 1
+    jarvis.plugins.call_async("wiim-tidal", "wiim_tidal_about", { id = "", artist = who, album = r.album }, { timeout_ms = 12000 }, function(x)
+      local d = x.ok and type(x.result) == "table" and x.result or {}
+      if (d.cover or "") ~= "" then sharp[key] = d.cover end
+    end)
+  end
+  return sharp[key] or nil
+end
 local function screen()
   if jarvis.now() - S.at > 2500 and not read() then return { error = OFFLINE } end
   local now = OPS.snapshot().value
@@ -1164,7 +1202,7 @@ local function screen()
   if from == "" and not S.active and (S.cur.cover or ""):find("^https?://resources%.tidal%.com/") then from = "TIDAL" end
   for i = 1, math.min(3, #now.next) do next[i] = { title = now.next[i].Title, artist = now.next[i].Author } end
   return { playing = S.playing, paused = S.paused, title = on and S.cur.Title or "", artist = on and S.cur.Author or "",
-    cover = on and S.cur.cover or "", source = on and (SHORT[from] or from) or "", sound = on and SOUND[S.cur.level or 0] or "", numbers = on and numbers() or "", pos = S.pos, dur = S.dur, volume = level(), next = next }
+    cover = on and (sharper() or S.cur.cover) or "", source = on and (SHORT[from] or from) or "", sound = on and SOUND[S.cur.level or 0] or "", numbers = on and numbers() or "", pos = S.pos, dur = S.dur, volume = level(), next = next }
 end
 
 local NUMBERS = {
@@ -1364,7 +1402,16 @@ return {
   end,
   -- Имя услышано (prob) или Джарвиса перебили: музыку тише. Разговор кончился: как было.
   on_event = function(ev)
-    if ev.type == "dialog.ended" then unhush() return end
+    if ev.type == "dialog.ended" then
+      -- «Джарвис, стоп»: Джарвис заканчивает разговор, а музыку не трогает. Человек ждёт, что она замолчит.
+      if ev.reason == "stop" and origin() then
+        local t = read()
+        told_at = -1e9
+        if t and t.state == "PLAYING" then OPS.pause() end
+      end
+      unhush()
+      return
+    end
     if hush then track(ev) end
     -- Позвали заново: всё, что скажут теперь, — новая просьба, а не повтор прежней.
     if ev.type == "dialog.listening" and ev.prob then skipped, last_play, quick_done, said = nil, nil, nil, {} end
@@ -1384,6 +1431,7 @@ return {
     {
       name = "wiim_sound_level",
       description = "Громкость музыки на WiiM, от 0 до 100. Используй для любых просьб о громкости музыки. "
+        .. "«Громче», «тише», «погромче», «потише» — тоже сюда (up или down), а не в music_control: он громкость не меняет и напрасно ответит, что музыка не играет. "
         .. "Громкость самой колонки меняй, только если человек прямо назвал колонку. Одна просьба — один вызов.",
       parameters = {
         type = "object",
@@ -1405,6 +1453,12 @@ return {
           return "OK"
         end
         if a.action == "undo" then undo_step() return "OK" end
+        if a.action == "unseen" then
+          local t = unseen and read()
+          local now = t and S.active and (t.state == "PLAYING" and "playing" or t.state:find("^PAUSED") and "paused")
+          if now then told_at = jarvis.now() end
+          return now or ""
+        end
         if a.action == "phrase" then return phrase_command(tostring(a.text or "")) end
         local n = tonumber(a.value)
         if n and (n < 0 or n > 100 or n % 1 ~= 0) then return "Громкость WiiM бывает от нуля до ста." end
